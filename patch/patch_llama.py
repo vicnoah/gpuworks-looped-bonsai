@@ -159,7 +159,7 @@ def main():
                             }
                         } else {
                             switch (t) {
-                                case 0: out_dim = q_out;             break;
+                                case 0: out_dim = 2 * q_out;         break; // fused q+gate
                                 case 1: out_dim = n_embd_k_gqa;      break;
                                 case 2: out_dim = n_embd_k_gqa;      break;
                                 case 3: in_dim  = q_out;             break;
@@ -198,7 +198,7 @@ def main():
                         }
                     } else {
                         switch (t) {
-                            case 0: out_dim = q_out_c;                                   break;
+                            case 0: out_dim = 2 * q_out_c;                               break; // fused q+gate
                             case 1: out_dim = n_embd_k_gqa;                              break;
                             case 2: out_dim = n_embd_k_gqa;                              break;
                             case 3: in_dim  = q_out_c;                                   break;
