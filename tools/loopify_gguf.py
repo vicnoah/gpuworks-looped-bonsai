@@ -162,7 +162,7 @@ def slot(idx, n_slots, max_slot):
     return max(0, min(int(idx), cap))
 
 
-def build_adapter(path, passes, core_start, core_end, coda_layers, ref_layers):
+def build_adapter(path, passes, core_start, core_end, coda_layers, ref_layers, skip_targets=()):
     """Return [(name, dims, gtype, payload_bytes)] for the baked adapter."""
     st = Safetensors(path)
     meta = {}
@@ -237,6 +237,8 @@ def build_adapter(path, passes, core_start, core_end, coda_layers, ref_layers):
 
             gdn = st.has(pfx + "layer.linear_attn.in_proj_qkv.lora_a")
             for t, sub in (TARGETS_GDN if gdn else TARGETS_ATTN):
+                if t in skip_targets:
+                    continue
                 la_key = pfx + "layer." + sub + ".lora_a"
                 lb_key = pfx + "layer." + sub + ".lora_b"
                 if not st.has(la_key):
@@ -264,6 +266,8 @@ def build_adapter(path, passes, core_start, core_end, coda_layers, ref_layers):
         pfx = "coda.%d." % j
         gdn = st.has(pfx + "linear_attn.in_proj_qkv.lora_a")
         for t, sub in (TARGETS_GDN if gdn else TARGETS_ATTN):
+            if t in skip_targets:
+                continue
             la_key = pfx + sub + ".lora_a"
             lb_key = pfx + sub + ".lora_b"
             if not st.has(la_key):
@@ -291,6 +295,8 @@ def main():
     ap.add_argument("--adapter", default=None, help="loopedqwen ckpt_*.safetensors")
     ap.add_argument("--coda-layers", type=int, default=12)
     ap.add_argument("--skip-name", action="store_true")
+    ap.add_argument("--skip-targets", default="",
+                    help="comma separated adapter targets to leave out (debug/perf builds)")
     a = ap.parse_args()
 
     extra = a.passes - 1
@@ -379,7 +385,8 @@ def main():
     # ---- adapter
     extra_tensors = []
     if a.adapter:
-        extra_tensors = build_adapter(a.adapter, a.passes, a.start, a.end, a.coda_layers, {})
+        skip = tuple(t for t in a.skip_targets.split(",") if t)
+        extra_tensors = build_adapter(a.adapter, a.passes, a.start, a.end, a.coda_layers, {}, skip)
         for name, dims, gtype, payload in extra_tensors:
             out.append((name, tuple(dims), gtype, -1, len(payload), payload))
 

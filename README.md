@@ -95,18 +95,66 @@ patch_llama.py <llama.cpp-checkout>
 
 T 越大越"原味"，但每多一个 pass 就多一份 core 块权重（**+1.31 GiB**）和一份 KV/GDN 状态：
 
-| T | 文件 | 权重显存 | 12 GB 卡上能开的上下文 |
+| T | 文件 | 权重显存 | 12 GB 卡上能开的上下文（实测） |
 |---|---|---|---|
 | 1（base） | 6.23 GiB | ~5.8 GiB | 128K+ |
-| 2 | 7.07 GiB | ~7.1 GiB | 64K |
-| **3** | **8.48 GiB** | **~8.5 GiB** | **32K** ← 推荐 |
-| 4 | 9.79 GiB | ~9.8 GiB | 8K（勉强） |
+| 2 | 7.07 GiB | ~7.1 GiB | 96K |
+| **3** | **8.48 GiB** | **~8.5 GiB** | **64K** ← 推荐 |
+| 4 | 9.79 GiB | ~9.8 GiB | 16K（64K 需 ~13.2 GiB，放不下） |
+
+推荐 T=3：权重只比 T=2 多 1.31 GiB，换来一个完整的额外 core pass，而 64K 上下文在
+12 GB 卡上仍然站得住。这是「单卡单实例 + 上下文不能太低」这条约束下的最优档。
 
 ## 4. 实测
 
-RTX 4070 SUPER 12 GB（12282 MiB），`-ngl 99 -fa on -np 1`，单卡单实例，`--jinja`，KV q4_0。
+RTX 4070 SUPER 12 GB（12282 MiB），`-ngl 99 -fa on -np 1`，单卡单实例，`--jinja`，KV q4_0，
+MTP 投机解码开启（`--spec-type draft-mtp --spec-draft-n-max 3`）。
 
-<!-- MEASUREMENTS -->
+### 4.1 上下文与显存（T=3，含 q/gate LoRA 的完整适配器）
+
+| 上下文 | 显存 | decode | prefill |
+|---|---|---|---|
+| 16K | 10310 MiB | 67.2 tok/s | — |
+| 32K | 10910 MiB | 61.1 tok/s | — |
+| 48K | 11366 MiB | 64.0 tok/s | — |
+| **64K** | **11864 MiB** | **64.9 tok/s** | **544 tok/s** |
+
+- 每 16K 上下文约 **530 MiB** KV（q4_0，K/V 同精度）。64K 时距 12282 MiB 上限只剩 418 MiB，
+  这就是这张卡的真实天花板。
+- **吞吐几乎不随上下文下降**：循环模型的成本在权重带宽，不在 KV。所以能开 64K 就开 64K，
+  没有理由为了速度退回 32K。
+- prefill 必须在长 prompt 上量：5.2K token 的 prompt 实测 **544 tok/s**；短 prompt 报出的
+  20–30 tok/s 全部是请求延迟，不是算力。
+- 纯重复（`loop3-noq`，无 q/gate LoRA）在 32K 是 10838 MiB，加上 12288×16 的 q/gate 适配器后
+  10910 MiB —— 适配器本身只占 72 MiB。
+
+### 4.2 质量：teacher-forced NLL
+
+`/v1/completions` 不回吐 prompt 的 logprob，所以用 `/tokenize` 取到精确 token 序列后逐个位置
+要 1 token、`n_probs=150`，从 top-k 里读**真实下一个 token** 的概率（`tools/nll.py`，
+300 个位置约 2 分钟，prompt cache 让每步只算 1 个 token）。语料是同一段 300 token 英文散文，
+各变体均计分 269 个位置：
+
+| 变体 | mean NLL | ppl | Δ vs 基座 |
+|---|---|---|---|
+| 基座 T=1 | 2.16252 | 8.693 | — |
+| **循环 T=3，`LOOP_QG_PERM=1`** | **2.15816** | **8.655** | **−0.004** |
+| 循环 T=3，`LOOP_QG_PERM=0` | 2.17864 | 8.834 | +0.016 |
+| 循环 T=3，无 q/gate LoRA | 2.15443 | 8.623 | −0.008 |
+
+三点结论：
+
+1. **行序必须是 `perm=1`**。GGUF 里 `attn_q.weight` 是按 head 交错的
+   `[q_h0|gate_h0|q_h1|gate_h1|…]`（`qwen35.cpp` 里 `Qcur`/`gate` 两个 `view_3d` 的
+   `nb1 = esz*hd*2`、gate 偏移 `esz*hd` 就是证据），而检查点的 q_proj LoRA 是
+   `[q_all|gate_all]` 分块；`perm=0` 等于把 delta 的行序打乱再注进去，是四个变体里唯一
+   明显退化的那个。`LOOP_QG_PERM` 默认就是 1，正常不需要动。
+2. **q/gate LoRA 在这个检查点（step 200）贡献很小** —— 开不开、开对开错都在 0.02 nat
+   以内。它是 rank-16、只挂在 `routing_and_out` 目标上，主要表达力在 WorkspaceEntry /
+   CrossPassMixer（rank 128）和 LoopCD 上。
+3. 循环 T=3 在这段散文上略优于基座 T=1，属于"不吃亏"的量级；循环的价值在深度泛化，
+   不在同分布困惑度 —— 这类小样本 NLL 只适合做**同架构内的 A/B**（行序、slot 折叠），
+   不适合用来宣称模型变强了。
 
 ## 5. 部署到 GPUWorks
 
@@ -122,6 +170,11 @@ tools/
   loopify_gguf.py     # GGUF 重写 + 适配器折叠
   verify_bake.py      # 把烤进去的适配器读回来跟 ckpt 逐元素比对
   measure.sh          # 单卡显存/吞吐测量
+  sweep.sh            # 批量扫 T × 上下文，报显存/decode
+  bench.sh            # 长 prompt 测真实 prefill，不算请求延迟
+  nll.py              # teacher-forced NLL（逐位置 n_probs，用来 A/B 适配器）
+  ab_qg.sh            # q/gate 行序 A/B（perm=1 vs perm=0）
+  ask.py / cmp.py     # 单实例 / 多实例对照生成
 patch/
   patch_llama.py      # 文本级打补丁（锚点全 assert）
   qwen35_loop.h       # 适配器算子（纯 ggml）
