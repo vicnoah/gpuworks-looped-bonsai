@@ -38,11 +38,21 @@ GGML_TYPE_F32 = 0
 GGML_TYPE_F16 = 1
 
 # adapter target -> (safetensors sub-name, ggml tensor "in" width source)
-LORA_TARGETS = [
+# GDN (gated delta net) steps route through in_proj_* / out_proj; the four full-attention
+# steps inside the core use q/k/v/o_proj instead.  Both share the mlp projections.
+TARGETS_GDN = [
     ("qkv",  "linear_attn.in_proj_qkv"),
     ("a",    "linear_attn.in_proj_a"),
     ("b",    "linear_attn.in_proj_b"),
     ("out",  "linear_attn.out_proj"),
+    ("up",   "mlp.up_proj"),
+    ("down", "mlp.down_proj"),
+]
+TARGETS_ATTN = [
+    ("q",    "self_attn.q_proj"),
+    ("k",    "self_attn.k_proj"),
+    ("v",    "self_attn.v_proj"),
+    ("o",    "self_attn.o_proj"),
     ("up",   "mlp.up_proj"),
     ("down", "mlp.down_proj"),
 ]
@@ -221,12 +231,14 @@ def build_adapter(path, passes, core_start, core_end, coda_layers, ref_layers):
             add("mx.%d.g.p%d" % (i, p), [5120], GGML_TYPE_F32, f32_bytes(g))
             add("mx.%d.dk.p%d" % (i, p), [5120], GGML_TYPE_F32, f32_bytes(d))
 
-            for t, sub in LORA_TARGETS:
+            gdn = st.has(pfx + "layer.linear_attn.in_proj_qkv.lora_a")
+            for t, sub in (TARGETS_GDN if gdn else TARGETS_ATTN):
                 la_key = pfx + "layer." + sub + ".lora_a"
                 lb_key = pfx + "layer." + sub + ".lora_b"
                 if not st.has(la_key):
                     continue
-                in_dim, out_dim = ref_layers[(i, t)]
+                in_dim = st.header[la_key]["shape"][1]
+                out_dim = st.header[lb_key]["shape"][0]
                 a = st.get(la_key)                       # (r, in)
                 b = st.get(lb_key)                       # (out, r)
                 gate = [1.0] * rank
@@ -246,12 +258,14 @@ def build_adapter(path, passes, core_start, core_end, coda_layers, ref_layers):
     # ---- coda layers
     for j in range(coda_layers):
         pfx = "coda.%d." % j
-        for t, sub in LORA_TARGETS:
+        gdn = st.has(pfx + "linear_attn.in_proj_qkv.lora_a")
+        for t, sub in (TARGETS_GDN if gdn else TARGETS_ATTN):
             la_key = pfx + sub + ".lora_a"
             lb_key = pfx + sub + ".lora_b"
             if not st.has(la_key):
                 continue
-            in_dim, out_dim = ref_layers[("coda", j, t)]
+            in_dim = st.header[la_key]["shape"][1]
+            out_dim = st.header[lb_key]["shape"][0]
             a = st.get(la_key)
             b = st.get(lb_key)
             scale = alpha / float(rank)
@@ -261,18 +275,6 @@ def build_adapter(path, passes, core_start, core_end, coda_layers, ref_layers):
             add("lo.c%d.%s.b" % (j, t), [rank, out_dim], GGML_TYPE_F16, f16_bytes(b))
 
     return out
-
-
-def lora_dims(src_infos):
-    """in/out width of the 6 LoRA targets, read from the source GGUF tensor table."""
-    dims = {}
-    for name, dp, gt, off, nb in src_infos:
-        p = block_index(name)
-        if p is None:
-            continue
-        i, tail = p
-        dims[(i, tail)] = dp
-    return dims
 
 
 def main():
@@ -373,37 +375,7 @@ def main():
     # ---- adapter
     extra_tensors = []
     if a.adapter:
-        tdim = lora_dims(infos)
-
-        def ref_width(i, target):
-            if target == "qkv":
-                return tdim[(i, "ssm_qkv.weight")][0], tdim[(i, "ssm_qkv.weight")][1]
-            if target in ("a", "b"):
-                return tdim[(i, "ssm_beta.weight")][0], tdim[(i, "ssm_beta.weight")][1]
-            if target == "out":
-                return tdim[(i, "ssm_out.weight")][0], tdim[(i, "ssm_out.weight")][1]
-            if target == "up":
-                return tdim[(i, "ffn_up.weight")][0], tdim[(i, "ffn_up.weight")][1]
-            if target == "down":
-                return tdim[(i, "ffn_down.weight")][0], tdim[(i, "ffn_down.weight")][1]
-            raise KeyError(target)
-
-        ref_layers = {}
-        for i in range(a.end - a.start):
-            for t, _ in LORA_TARGETS:
-                try:
-                    ref_layers[(i, t)] = ref_width(a.start + i, t)
-                except KeyError:
-                    pass
-        coda_phys = a.end + extra * span
-        for j in range(a.coda_layers):
-            for t, _ in LORA_TARGETS:
-                try:
-                    ref_layers[("coda", j, t)] = ref_width(coda_phys + j, t)
-                except KeyError:
-                    pass
-
-        extra_tensors = build_adapter(a.adapter, a.passes, a.start, a.end, a.coda_layers, ref_layers)
+        extra_tensors = build_adapter(a.adapter, a.passes, a.start, a.end, a.coda_layers, {})
         for name, dims, gtype, payload in extra_tensors:
             out.append((name, tuple(dims), gtype, -1, len(payload), payload))
 

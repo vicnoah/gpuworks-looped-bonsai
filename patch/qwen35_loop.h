@@ -134,9 +134,9 @@ static inline ggml_tensor * q35_loop_cd(
     return q35_loop_rms_match(ctx, h, m_prev);
 }
 
-// out += (x @ A) @ B   -- the LoRA lives in the primal basis and reads the *unrotated* input
-static inline ggml_tensor * q35_loop_lora(
-        ggml_context * ctx, const llama_model & model, ggml_tensor * out, ggml_tensor * x,
+// (x @ A) @ B   -- the LoRA lives in the primal basis and reads the *unrotated* input
+static inline ggml_tensor * q35_loop_delta(
+        ggml_context * ctx, const llama_model & model, ggml_tensor * x,
         int mode, int p, int i, int j, const char * t) {
     char key[64];
     if (mode == 1) {
@@ -146,7 +146,7 @@ static inline ggml_tensor * q35_loop_lora(
     }
     ggml_tensor * a = q35_loop_get(model, key);
     if (!a) {
-        return out;
+        return nullptr;
     }
     if (mode == 1) {
         snprintf(key, sizeof(key), "lo.p%d.%d.%s.b", p, i, t);
@@ -155,7 +155,31 @@ static inline ggml_tensor * q35_loop_lora(
     }
     ggml_tensor * b = q35_loop_get(model, key);
     if (!b) {
-        return out;
+        return nullptr;
     }
-    return ggml_add(ctx, out, ggml_mul_mat(ctx, b, ggml_mul_mat(ctx, a, x)));
+    return ggml_mul_mat(ctx, b, ggml_mul_mat(ctx, a, x));
+}
+
+static inline ggml_tensor * q35_loop_lora(
+        ggml_context * ctx, const llama_model & model, ggml_tensor * out, ggml_tensor * x,
+        int mode, int p, int i, int j, const char * t) {
+    ggml_tensor * d = q35_loop_delta(ctx, model, x, mode, p, i, j, t);
+    return d ? ggml_add(ctx, out, d) : out;
+}
+
+// qwen35 fuses q with its gate *per head* (q0 g0 q1 g1 ...), so the q delta has to be
+// interleaved with zeros to land on the q half of the fused projection
+static inline ggml_tensor * q35_loop_lora_qg(
+        ggml_context * ctx, const llama_model & model, ggml_tensor * qg, ggml_tensor * x,
+        int mode, int p, int i, int j, int64_t hd, int64_t nh) {
+    ggml_tensor * d = q35_loop_delta(ctx, model, x, mode, p, i, j, "q");
+    if (d == nullptr) {
+        return qg;
+    }
+    const int64_t n = d->ne[1];
+    ggml_tensor * z   = ggml_scale(ctx, d, 0.0f);
+    ggml_tensor * cat = ggml_concat(ctx,
+            ggml_reshape_3d(ctx, d, hd, nh, n),
+            ggml_reshape_3d(ctx, z, hd, nh, n), 0);
+    return ggml_add(ctx, qg, ggml_reshape_2d(ctx, cat, 2 * hd * nh, n));
 }

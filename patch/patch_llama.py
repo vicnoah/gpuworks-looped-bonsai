@@ -82,7 +82,8 @@ def main():
 
     // ---- looped-workspace adapter tensors (baked into this GGUF by tools/loopify_gguf.py)
     {
-        static const char * k_targets[6] = { "qkv", "a", "b", "out", "up", "down" };
+        static const char * k_targets[6]      = { "qkv", "a", "b", "out", "up", "down" };
+        static const char * k_targets_attn[6] = { "q",   "k", "v", "o",   "up", "down" };
 
         auto loop_tensor = [&](const std::string & key, std::initializer_list<int64_t> ne) -> ggml_tensor * {
             ggml_tensor * t = create_tensor(tn(LLM_TENSOR_ATTN_NORM, key.c_str(), 0), ne, TENSOR_NOT_REQUIRED);
@@ -130,10 +131,12 @@ def main():
                 snprintf(key, sizeof(key), "mx.%d.b", i);
                 loop_tensor(key, { 128, n_embd });
 
+                const bool    gdn      = layer.ssm_beta  != nullptr;
                 const int64_t wqkv_out = layer.wqkv      ? layer.wqkv->ne[1]      : 0;
                 const int64_t ssm_out  = layer.ssm_beta  ? layer.ssm_beta->ne[1]  : 0;
                 const int64_t v_out    = layer.ssm_out   ? layer.ssm_out->ne[0]   : 0;
                 const int64_t down_in  = layer.ffn_down  ? layer.ffn_down->ne[0]  : 0;
+                const int64_t q_out    = layer.wo        ? layer.wo->ne[0]        : 0;
 
                 for (int p = 1; p < n_passes; ++p) {
                     snprintf(key, sizeof(key), "mx.%d.g.p%d", i, p);
@@ -141,24 +144,37 @@ def main():
                     snprintf(key, sizeof(key), "mx.%d.dk.p%d", i, p);
                     loop_tensor(key, { n_embd });
 
-                    for (int t = 0; t < 6; ++t) {
-                        const char * tn_ = k_targets[t];
+                    for (int t = 0; t < (gdn ? 6 : 6); ++t) {
+                        // GDN steps: qkv / a / b / out / up / down; full-attention steps: q / k / v / o / up / down
+                        const char * tn_ = gdn ? k_targets[t] : k_targets_attn[t];
                         int64_t in_dim = n_embd, out_dim = 0;
-                        switch (t) {
-                            case 0: out_dim = wqkv_out; break;
-                            case 1: out_dim = ssm_out;  break;
-                            case 2: out_dim = ssm_out;  break;
-                            case 3: in_dim  = v_out;    break;
-                            case 4: out_dim = n_ff;     break;
-                            case 5: in_dim  = down_in;  break;
+                        if (gdn) {
+                            switch (t) {
+                                case 0: out_dim = wqkv_out; break;
+                                case 1: out_dim = ssm_out;  break;
+                                case 2: out_dim = ssm_out;  break;
+                                case 3: in_dim  = v_out;    break;
+                                case 4: out_dim = n_ff;     break;
+                                case 5: in_dim  = down_in;  break;
+                            }
+                        } else {
+                            switch (t) {
+                                case 0: out_dim = q_out;             break;
+                                case 1: out_dim = n_embd_k_gqa;      break;
+                                case 2: out_dim = n_embd_k_gqa;      break;
+                                case 3: in_dim  = q_out;             break;
+                                case 4: out_dim = n_ff;              break;
+                                case 5: in_dim  = down_in;           break;
+                            }
                         }
                         if (out_dim == 0) {
                             out_dim = n_embd;
                         }
+                        const bool o_side = gdn ? (t == 3 || t == 5) : (t == 3 || t == 5);
                         snprintf(key, sizeof(key), "lo.p%d.%d.%s.a", p, i, tn_);
                         loop_tensor(key, { in_dim, lora_r });
                         snprintf(key, sizeof(key), "lo.p%d.%d.%s.b", p, i, tn_);
-                        loop_tensor(key, { lora_r, t == 3 || t == 5 ? n_embd : out_dim });
+                        loop_tensor(key, { lora_r, o_side ? n_embd : out_dim });
                     }
                 }
             }
@@ -166,16 +182,29 @@ def main():
             const int coda_phys = core_end + (n_passes - 1) * (core_end - core_start);
             for (int j = 0; j < 12 && coda_phys + j < n_layer; ++j) {
                 const auto & layer = layers[coda_phys + j];
+                const bool gdn = layer.ssm_beta != nullptr;
+                const int64_t q_out_c = layer.wo ? layer.wo->ne[0] : 0;
                 for (int t = 0; t < 6; ++t) {
-                    const char * tn_ = k_targets[t];
+                    const char * tn_ = gdn ? k_targets[t] : k_targets_attn[t];
                     int64_t in_dim = n_embd, out_dim = 0;
-                    switch (t) {
-                        case 0: out_dim = layer.wqkv     ? layer.wqkv->ne[1]     : 0; break;
-                        case 1: out_dim = layer.ssm_beta ? layer.ssm_beta->ne[1] : 0; break;
-                        case 2: out_dim = layer.ssm_beta ? layer.ssm_beta->ne[1] : 0; break;
-                        case 3: in_dim  = layer.ssm_out  ? layer.ssm_out->ne[0]  : 0; break;
-                        case 4: out_dim = n_ff;                                       break;
-                        case 5: in_dim  = layer.ffn_down ? layer.ffn_down->ne[0] : 0; break;
+                    if (gdn) {
+                        switch (t) {
+                            case 0: out_dim = layer.wqkv     ? layer.wqkv->ne[1]     : 0; break;
+                            case 1: out_dim = layer.ssm_beta ? layer.ssm_beta->ne[1] : 0; break;
+                            case 2: out_dim = layer.ssm_beta ? layer.ssm_beta->ne[1] : 0; break;
+                            case 3: in_dim  = layer.ssm_out  ? layer.ssm_out->ne[0]  : 0; break;
+                            case 4: out_dim = n_ff;                                       break;
+                            case 5: in_dim  = layer.ffn_down ? layer.ffn_down->ne[0] : 0; break;
+                        }
+                    } else {
+                        switch (t) {
+                            case 0: out_dim = q_out_c;                                   break;
+                            case 1: out_dim = n_embd_k_gqa;                              break;
+                            case 2: out_dim = n_embd_k_gqa;                              break;
+                            case 3: in_dim  = q_out_c;                                   break;
+                            case 4: out_dim = n_ff;                                      break;
+                            case 5: in_dim  = layer.ffn_down ? layer.ffn_down->ne[0] : 0; break;
+                        }
                     }
                     if (out_dim == 0) {
                         out_dim = n_embd;
@@ -293,6 +322,29 @@ def main():
         """    ggml_tensor * alpha = build_lora_mm(model.layers[il].ssm_alpha, cur, model.layers[il].ssm_alpha_s);
     alpha = q35_loop_lora(ctx0, model, alpha, cur, loop_mode, loop_p, loop_i, il - loop_coda_start, "a");
     alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);""")
+
+    sub(q35,
+        """    cb(Qcur_full, "Qcur_full", il);
+    cb(Kcur, "Kcur", il);
+    cb(Vcur, "Vcur", il);""",
+        """    cb(Qcur_full, "Qcur_full", il);
+    cb(Kcur, "Kcur", il);
+    cb(Vcur, "Vcur", il);
+
+    if (loop_mode != 0) {
+        Qcur_full = q35_loop_lora_qg(ctx0, model, Qcur_full, cur, loop_mode, loop_p, loop_i,
+                                     il - loop_coda_start, n_embd_head, n_head);
+        Kcur = q35_loop_lora(ctx0, model, Kcur, cur, loop_mode, loop_p, loop_i, il - loop_coda_start, "k");
+        Vcur = q35_loop_lora(ctx0, model, Vcur, cur, loop_mode, loop_p, loop_i, il - loop_coda_start, "v");
+    }""")
+
+    sub(q35,
+        """    cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);""",
+        """    {
+        ggml_tensor * wo_in = cur;
+        cur = build_lora_mm(model.layers[il].wo, wo_in, model.layers[il].wo_s);
+        cur = q35_loop_lora(ctx0, model, cur, wo_in, loop_mode, loop_p, loop_i, il - loop_coda_start, "o");
+    }""")
 
     sub(q35,
         """    cur = build_lora_mm(model.layers[il].ssm_out, final_output, model.layers[il].ssm_out_s);
