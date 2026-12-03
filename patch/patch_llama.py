@@ -261,8 +261,9 @@ def main():
                 const int p = 1 + rel / loop_span;
                 const int i = rel % loop_span;
                 if (i == 0) {
-                    loop_penult = loop_prev;
                     loop_prev   = (p == 1) ? loop_m0 : loop_pass_out;
+                    // LoopCD ref is "prev" -> m_{T-2}: at the final pass m_{p-1} *is* m_{T-2}
+                    loop_penult = loop_prev;
                     inpL        = q35_loop_entry(ctx0, model, p, loop_anchor, loop_prev);
                 } else {
                     inpL = q35_loop_mixer(ctx0, model, p, i, inpL, loop_prev);

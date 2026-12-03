@@ -18,7 +18,9 @@ on:
 
 env:
   LLAMA_TAG: prism-b12232-f702476
-  IMAGE: ghcr.io/vicnoah/gpuworks-bonsai-nvidia
+  # a package owned by *this* repo: GITHUB_TOKEN can create/write it (the older
+  # gpuworks-bonsai-nvidia package belongs to another repo and rejects our token)
+  IMAGE: ghcr.io/vicnoah/gpuworks-looped-bonsai-nvidia
 
 jobs:
   build:
@@ -80,8 +82,13 @@ jobs:
           mkdir -p docker/bin
           cp -a out/bin/. docker/bin/
           cp tools/loopify_gguf.py docker/loopify_gguf.py
-          curl -sSL -o docker/ckpt_200.safetensors \
+          curl -fsSL --retry 5 -o docker/ckpt_200.safetensors \
+            https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B/resolve/main/v3.1/ckpt_200.safetensors \
+          || curl -fsSL --retry 5 -o docker/ckpt_200.safetensors \
             https://hf-mirror.com/sliderforthewin/Looped-Qwen3.8-27B/resolve/main/v3.1/ckpt_200.safetensors
+          curl -fsSL -o docker/ckpt_200.json \
+            https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B/resolve/main/v3.1/ckpt_200.json
+          test "$(stat -c%s docker/ckpt_200.safetensors)" = "251489886"
           ls -la docker docker/bin | head -20
 
       - name: image

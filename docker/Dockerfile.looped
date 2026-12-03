@@ -16,6 +16,9 @@ ENV PATH="/opt/llama/bin:${PATH}" \
 
 COPY loopify_gguf.py /opt/loop/tools/loopify_gguf.py
 COPY ckpt_200.safetensors /opt/loop/ckpt.safetensors
+# the sidecar json carries loop_config (lora_alpha / T_max); without it the baker
+# falls back to T_max = passes and folds the wrong slot rows
+COPY ckpt_200.json /opt/loop/ckpt.json
 COPY start-looped.sh /usr/local/bin/start-looped.sh
 RUN chmod +x /usr/local/bin/start-looped.sh
 

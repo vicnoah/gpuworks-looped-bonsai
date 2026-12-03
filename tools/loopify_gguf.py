@@ -166,15 +166,17 @@ def build_adapter(path, passes, core_start, core_end, coda_layers, ref_layers):
     """Return [(name, dims, gtype, payload_bytes)] for the baked adapter."""
     st = Safetensors(path)
     meta = {}
+    raw = {}
     jpath = os.path.splitext(path)[0] + ".json"
     if os.path.exists(jpath):
         with open(jpath) as f:
-            meta = json.load(f).get("loop_config", {})
+            raw = json.load(f)
+        meta = raw.get("loop_config", raw)
     alpha = float(meta.get("lora_alpha", 32.0))
     rank = int(meta.get("lora_rank", 16))
-    max_slot = int(meta.get("T_max", passes))
-    n_slots_pass = len(st.header["workspace_entry.g_state_pass"]["shape"]) and \
-        st.header["workspace_entry.g_state_pass"]["shape"][0]
+    # T_max is a top-level field of ckpt_*.json, not part of loop_config
+    max_slot = int(raw.get("T_max", meta.get("T_max", meta.get("t_max", passes))))
+    n_slots_pass = int(st.header["workspace_entry.g_state_pass"]["shape"][0])
 
     out = []
     tag = "blk.0.attn_norm."

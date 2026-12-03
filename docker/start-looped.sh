@@ -36,7 +36,12 @@ if [ -z "$SRC" ]; then
   exit 1
 fi
 
-OUT="$CACHE/$(basename "$SRC" .gguf)-loop${PASSES}.gguf"
+SUFFIX="-loop${PASSES}"
+if [ -f "$CKPT" ]; then
+  # the baked file now also carries the adapter, so it must not reuse a plain-loop cache
+  SUFFIX="${SUFFIX}-ws"
+fi
+OUT="$CACHE/$(basename "$SRC" .gguf)${SUFFIX}.gguf"
 if [ ! -s "$OUT" ]; then
   echo "baking: T=$PASSES, core ${LOOP_START}..$((LOOP_END - 1)), adapter=$CKPT" >&2
   mkdir -p "$CACHE"
