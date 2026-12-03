@@ -1,0 +1,4 @@
+*.gguf
+*.tmp
+src/tree.json
+__pycache__/

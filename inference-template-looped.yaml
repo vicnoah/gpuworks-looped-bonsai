@@ -1,0 +1,150 @@
+# GPUWorks inference template - Looped Ternary-Bonsai-2.5-27B (NVIDIA only)
+#
+# Same shape as the plain Bonsai template, with two changes:
+#   1. image  -> the derived image that adds python3 + loopify (docker/Dockerfile)
+#   2. weights -> still the *base* modelscope GGUF; the looped variant is baked
+#                 at container start, so no 7 GiB artifact has to be hosted.
+#
+# Import: Inference Templates -> Import Templates
+#         (or POST /api/v1/inference-templates/import)
+models:
+  - model_id: prism-ml/ternary-bonsai-2.5-27b-looped
+    source: user
+    display_title: Looped Ternary Bonsai 2.5 27B (T=2, recurrent depth)
+    parameter_count: 27B
+    architecture: Qwen3.8-27B
+    context_length: 65536
+    input_modalities: [text]
+    specs:
+      # 12 GB consumer cards. Measured on RTX 4070 SUPER 12GB (12282 MiB):
+      #   base T=1, ctx 16K, KV q8_0        -> 6789 MiB
+      #   looped T=2, ctx 16K, KV q8_0      -> 8263 MiB
+      #   looped T=2, ctx 32K, KV q4_0+MTP  -> 9349 MiB   <-- this spec
+      - name: bonsai-loop2-27b-cuda-12g-32k
+        display_name_zh_cn: NVIDIA 12GB · 循环 T=2 · 32K
+        display_name_en: NVIDIA 12GB · looped T=2 · 32K
+        scenario: balanced
+        engine: callable
+        image: ghcr.io/vicnoah/gpuworks-bonsai-nvidia:looped-t2-cuda12.8
+        weights:
+          quantization: ptq1_0
+          sources:
+            - modelscope:
+                repo_id: prism-ml/Ternary-Bonsai-2.5-27B-GGUF
+                revision: 7d514b3e5efec2964456e23ddf012cc209b71ca8
+                # single file, not the whole repo (~49 GB)
+                subfolder: Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf
+        # base GGUF; the 7.07 GiB looped file is produced at container start
+        weight_bytes: 6232818944
+        gpus:
+          vendor: nvidia
+          cc: '>=8.0'
+        placement:
+          language: starlark
+          resolver: |
+            def resolve(gpu):
+              if gpu.count != 1 or gpu.min_memory_gib < 11.5:
+                return reject("需要 1 张 12 GiB 显存（>=12282 MiB）的 NVIDIA GPU (compute capability >= 8.0)")
+              return accept(gpu_memory_mib_per_device=9600)
+        api:
+          health_endpoint: /health
+          operations:
+            - request_encoding: json
+              type: openai.chat
+              endpoint: /v1/chat/completions
+              mode: stream
+        # GPUWorks 1.0.6 import validator only scans args/entrypoint/pre_start_argv/
+        # env/pre_start_script for the callable engine's required ${API_PORT}.
+        env:
+          API_PORT: "${GPUWORKS_API_PORT}"
+          LOOP_PASSES: "2"
+          BONSAI_CTX: "32768"
+          BONSAI_KV_TYPE: q4_0
+          BONSAI_SPECULATIVE: "1"
+        manual_command: |
+          set -eu
+          exec /usr/local/bin/start-looped.sh
+
+      # Long-context tier: 64K on a 12 GB card, MTP off to buy KV room.
+      - name: bonsai-loop2-27b-cuda-12g-64k
+        display_name_zh_cn: NVIDIA 12GB · 循环 T=2 · 64K
+        display_name_en: NVIDIA 12GB · looped T=2 · 64K
+        scenario: throughput
+        engine: callable
+        image: ghcr.io/vicnoah/gpuworks-bonsai-nvidia:looped-t2-cuda12.8
+        weights:
+          quantization: ptq1_0
+          sources:
+            - modelscope:
+                repo_id: prism-ml/Ternary-Bonsai-2.5-27B-GGUF
+                revision: 7d514b3e5efec2964456e23ddf012cc209b71ca8
+                subfolder: Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf
+        weight_bytes: 6232818944
+        gpus:
+          vendor: nvidia
+          cc: '>=8.0'
+        placement:
+          language: starlark
+          resolver: |
+            def resolve(gpu):
+              if gpu.count != 1 or gpu.min_memory_gib < 11.5:
+                return reject("需要 1 张 12 GiB 显存（>=12282 MiB）的 NVIDIA GPU (compute capability >= 8.0)")
+              return accept(gpu_memory_mib_per_device=10200)
+        api:
+          health_endpoint: /health
+          operations:
+            - request_encoding: json
+              type: openai.chat
+              endpoint: /v1/chat/completions
+              mode: stream
+        env:
+          API_PORT: "${GPUWORKS_API_PORT}"
+          LOOP_PASSES: "2"
+          BONSAI_CTX: "65536"
+          BONSAI_KV_TYPE: q4_0
+          BONSAI_SPECULATIVE: "1"
+        manual_command: |
+          set -eu
+          exec /usr/local/bin/start-looped.sh
+
+      # 8-12 GB cards: 16K, q8_0 KV, no speculative decoding (smallest footprint).
+      - name: bonsai-loop2-27b-cuda-8g-16k
+        display_name_zh_cn: NVIDIA 8-12GB · 循环 T=2 · 16K
+        display_name_en: NVIDIA 8-12GB · looped T=2 · 16K
+        scenario: latency
+        engine: callable
+        image: ghcr.io/vicnoah/gpuworks-bonsai-nvidia:looped-t2-cuda12.8
+        weights:
+          quantization: ptq1_0
+          sources:
+            - modelscope:
+                repo_id: prism-ml/Ternary-Bonsai-2.5-27B-GGUF
+                revision: 7d514b3e5efec2964456e23ddf012cc209b71ca8
+                subfolder: Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf
+        weight_bytes: 6232818944
+        gpus:
+          vendor: nvidia
+          cc: '>=8.0'
+        placement:
+          language: starlark
+          resolver: |
+            def resolve(gpu):
+              if gpu.count != 1 or gpu.min_memory_gib < 8:
+                return reject("需要 1 张至少 8 GiB 显存的 NVIDIA GPU (compute capability >= 8.0)")
+              return accept(gpu_memory_mib_per_device=8600)
+        api:
+          health_endpoint: /health
+          operations:
+            - request_encoding: json
+              type: openai.chat
+              endpoint: /v1/chat/completions
+              mode: stream
+        env:
+          API_PORT: "${GPUWORKS_API_PORT}"
+          LOOP_PASSES: "2"
+          BONSAI_CTX: "16384"
+          BONSAI_KV_TYPE: q8_0
+          BONSAI_SPECULATIVE: "0"
+        manual_command: |
+          set -eu
+          exec /usr/local/bin/start-looped.sh
