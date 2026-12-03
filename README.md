@@ -103,12 +103,21 @@ inference-template-looped.yaml
 ```
 
 ```bash
-# 1. 构建（只需一次，约 1 分钟；改了 loopify 才需要重建）
+# 1. 构建（只需一次，约 90 秒；改了 loopify 才需要重建）
 docker build -f docker/Dockerfile -t ghcr.io/vicnoah/gpuworks-bonsai-nvidia:looped-t2-cuda12.8 .
 docker push ghcr.io/vicnoah/gpuworks-bonsai-nvidia:looped-t2-cuda12.8
+# 也可以交给 CI：push 到 main 时 .github/workflows/build-push.yml 自动构建
 
 # 2. 导入模板
 #    GPUWorks -> 推理模板 -> 导入模板 -> inference-template-looped.yaml
+```
+
+已实测的端到端结果（`local/looped-t2:cuda12.8`，RTX 4070 SUPER）：
+
+```
+loopify: baking T=2 (core 24..39) from /md/...PTQ1_0-mtp.gguf
+-> /tmp/looped/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp-loop2.gguf   7,589,448,640 B (7.07 GiB)
+health 200 after ~30 s，显存 9349 MiB，/v1/chat/completions 正常返回
 ```
 
 模板里有三档规格：
