@@ -6,8 +6,10 @@
 # and the 62.8M-parameter adapter is pre-folded for the configured T.
 FROM nvidia/cuda:12.8.1-runtime-ubuntu22.04
 
+# python3-minimal has no `json` module, which loopify_gguf.py imports on line 27;
+# the bake then dies with ModuleNotFoundError before llama-server is ever reached.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates python3-minimal libgomp1 \
+ && apt-get install -y --no-install-recommends ca-certificates python3 libgomp1 \
  && rm -rf /var/lib/apt/lists/*
 
 COPY bin/ /opt/llama/bin/
