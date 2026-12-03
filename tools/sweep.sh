@@ -18,7 +18,7 @@ BEFORE=$(nvidia-smi --id="$GPU" --query-gpu=memory.used --format=csv,noheader,no
 SPEC_ARGS=""
 [ "$SPEC" = "1" ] && SPEC_ARGS="--spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-p-min 0.1"
 
-docker run -d --name "$NAME" --gpus all -e CUDA_VISIBLE_DEVICES="$GPU" -p "$PORT":8080 \
+docker run -d --name "$NAME" --gpus all -e CUDA_VISIBLE_DEVICES="$GPU" -e LOOP_PASSES="$PASSES" -p "$PORT":8080 \
   -v /home/vector/loopbuild2/img/bin:/b:ro -v /home/vector/loopcache3:/cache:ro \
   nvidia/cuda:12.8.1-runtime-ubuntu22.04 bash -lc \
   "LD_LIBRARY_PATH=/b exec /b/llama-server -m /cache/$(basename "$GGUF") \

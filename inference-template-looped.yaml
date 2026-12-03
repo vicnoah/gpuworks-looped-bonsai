@@ -5,11 +5,18 @@
 # rank-16 LoRA + LoopCD-Hidden) applied to the frozen Bonsai weights, with the
 # core block [24, 40) replayed T times.
 #
+# T is the total number of times those 16 layers run, first pass included, so
+# the effective depth is 64 + 16*(T-1):  T=1 -> 64 (stock), T=2 -> 80, T=3 -> 96.
+# loopedqwen's own default is T=3, and T=3 is also its best Bonsai number
+# (44.4% on its GPQA subset, tied with T=1 on 20% fewer tokens; T=4 collapses
+# to 27.8%), so every tier here is either T=3 or the long-context T=2.
+#
 # Image: GitHub Actions build of the PrismML llama.cpp fork with
 #        patch/qwen35_loop.h applied (CUDA 12.8, sm_89).
-# Weights: still the *base* modelscope GGUF. The looped file (8.48 GiB at T=3)
-#        is baked at container start from the base GGUF + the 240 MB adapter
-#        that ships inside the image, so nothing extra has to be hosted.
+# Weights: still the *base* modelscope GGUF. The looped file (8.48 GiB at T=3,
+#        7.18 GiB at T=2) is baked at container start from the base GGUF + the
+#        240 MB adapter that ships inside the image, so nothing extra has to be
+#        hosted.
 #
 # Import: Inference Templates -> Import Templates
 #         (or POST /api/v1/inference-templates/import)
@@ -19,25 +26,32 @@ models:
     display_title: Looped Ternary Bonsai 2.5 27B (T=3, gated workspace)
     parameter_count: 27B
     architecture: Qwen3.8-27B
-    context_length: 65536
+    context_length: 131072
     input_modalities: [text]
     specs:
       # Measured on RTX 4070 SUPER 12GB (12282 MiB), one instance per card,
-      # -ngl 99 -fa on -np 1, KV q4_0, MTP speculative decoding on:
-      #   T=3 ctx 16K -> 10310 MiB, decode 67.2 tok/s
-      #   T=3 ctx 32K -> 10910 MiB, decode 61.1 tok/s
-      #   T=3 ctx 48K -> 11387 MiB (interpolated from the 30 MiB/1K slope)
-      #   T=3 ctx 64K -> 11870 MiB, decode 63.8 tok/s, prefill 544 tok/s (5.2k prompt)
-      #   T=3 ctx 80K -> 11950 MiB, decode 55.8 tok/s   <- the real ceiling
-      #   T=3 ctx 96K -> layers spill to CPU, decode 2.8 tok/s
-      # Throughput barely moves with context, so the long tier is the default.
-      # NB: the platform keeps ~1223 MiB for itself, so available is 11059 MiB and
-      # the scheduler rejects any declaration above that. The 64K tier therefore
-      # declares 11000 and overruns it by 870 MiB -- it only fits a card with no
-      # other tenant. 48K is the safe long-context tier.
-      - name: bonsai-loop3-27b-cuda-12g-64k
-        display_name_zh_cn: NVIDIA 12GB · 循环 T=3 · 64K（独占卡）
-        display_name_en: NVIDIA 12GB · looped T=3 · 64K (exclusive card)
+      # -ngl 99 -fa on -np 1, KV q4_0, adapter active (LOOP_PASSES set).
+      # Memory is the absolute nvidia-smi value after load, not a before/after
+      # delta (the delta reads 300-450 MiB low while the previous container is
+      # still being reclaimed):
+      #   T=3  96K  MTP off -> 11534 MiB, decode 35.5 tok/s   <- default
+      #   T=3  64K  MTP on  -> 11880 MiB, decode 53.7 tok/s
+      #   T=2 128K  MTP on  -> 11752 MiB, decode 64.2 tok/s
+      #   T=3  32K  MTP on  -> 10910 MiB, decode 61.1 tok/s
+      #   T=3  16K  MTP off -> ~10310 MiB (q8_0), decode 67.2 tok/s
+      # With MTP off the KV slope is 28 MiB per 1K of context; the speculative
+      # draft context nearly doubles that, which is why MTP-on stops at 64K and
+      # MTP-off reaches 96K on the same weights. The platform keeps ~1223 MiB
+      # for itself, so available is 11059 MiB and the scheduler rejects any
+      # declaration above that; every long tier therefore declares 11000 and
+      # overruns it by 400-900 MiB, which only fits a card with no other tenant.
+
+      # Default: the longest context that still fits a 12 GB card. MTP is off
+      # because the draft context is worth about 32K of KV -- with it on the
+      # same weights stop at 64K.
+      - name: bonsai-loop3-27b-cuda-12g-96k
+        display_name_zh_cn: NVIDIA 12GB · 循环 T=3 · 96K（默认）
+        display_name_en: NVIDIA 12GB · looped T=3 · 96K (default)
         scenario: max_context
         engine: callable
         image: ghcr.io/vicnoah/gpuworks-looped-bonsai-nvidia:looped-t3-cuda12.8
@@ -60,7 +74,7 @@ models:
             def resolve(gpu):
               if gpu.count != 1 or gpu.min_memory_gib < 11.5:
                 return reject("需要 1 张 12 GiB 显存（>=12282 MiB）的 NVIDIA GPU (compute capability >= 8.0)")
-              # the card must not be shared: 64K needs 11864 MiB at runtime
+              # 96K needs 11513 MiB at runtime; the card must not be shared
               return accept(gpu_memory_mib_per_device=11000)
         api:
           health_endpoint: /health
@@ -75,19 +89,18 @@ models:
           API_PORT: "${GPUWORKS_API_PORT}"
           LOOP_PASSES: "3"
           LOOP_QG_PERM: "1"
-          BONSAI_CTX: "65536"
+          BONSAI_CTX: "98304"
           BONSAI_KV_TYPE: q4_0
-          BONSAI_SPECULATIVE: "1"
+          BONSAI_SPECULATIVE: "0"
         manual_command: |
           set -eu
           exec /usr/local/bin/start-looped.sh
 
-      # The default long-context tier: 48K at 11387 MiB leaves ~895 MiB against the
-      # 12282 MiB hard limit, i.e. it still starts on a card that already has a few
-      # hundred MiB of foreign allocations.
-      - name: bonsai-loop3-27b-cuda-12g-48k
-        display_name_zh_cn: NVIDIA 12GB · 循环 T=3 · 48K
-        display_name_en: NVIDIA 12GB · looped T=3 · 48K
+      # Same depth, MTP on: 1.5x faster decode, one third less context. Pick this
+      # when the workload is throughput-bound and 64K is enough.
+      - name: bonsai-loop3-27b-cuda-12g-64k
+        display_name_zh_cn: NVIDIA 12GB · 循环 T=3 · 64K · MTP
+        display_name_en: NVIDIA 12GB · looped T=3 · 64K · MTP
         scenario: balanced
         engine: callable
         image: ghcr.io/vicnoah/gpuworks-looped-bonsai-nvidia:looped-t3-cuda12.8
@@ -108,7 +121,7 @@ models:
             def resolve(gpu):
               if gpu.count != 1 or gpu.min_memory_gib < 11.5:
                 return reject("需要 1 张 12 GiB 显存（>=12282 MiB）的 NVIDIA GPU (compute capability >= 8.0)")
-              return accept(gpu_memory_mib_per_device=10800)
+              return accept(gpu_memory_mib_per_device=11000)
         api:
           health_endpoint: /health
           operations:
@@ -120,17 +133,62 @@ models:
           API_PORT: "${GPUWORKS_API_PORT}"
           LOOP_PASSES: "3"
           LOOP_QG_PERM: "1"
-          BONSAI_CTX: "49152"
+          BONSAI_CTX: "65536"
           BONSAI_KV_TYPE: q4_0
           BONSAI_SPECULATIVE: "1"
         manual_command: |
           set -eu
           exec /usr/local/bin/start-looped.sh
 
-      # Same model, half the KV. Use when the card also hosts a second workload.
+      # Long-context tier: one core pass less, so 128K fits and it is the fastest
+      # of the three long tiers. Effective depth 80 instead of 96.
+      - name: bonsai-loop2-27b-cuda-12g-128k
+        display_name_zh_cn: NVIDIA 12GB · 循环 T=2 · 128K · MTP
+        display_name_en: NVIDIA 12GB · looped T=2 · 128K · MTP
+        scenario: max_context
+        engine: callable
+        image: ghcr.io/vicnoah/gpuworks-looped-bonsai-nvidia:looped-t3-cuda12.8
+        weights:
+          quantization: ptq1_0
+          sources:
+            - modelscope:
+                repo_id: prism-ml/Ternary-Bonsai-2.5-27B-GGUF
+                revision: 7d514b3e5efec2964456e23ddf012cc209b71ca8
+                subfolder: Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf
+        weight_bytes: 6232818944
+        gpus:
+          vendor: nvidia
+          cc: '>=8.0'
+        placement:
+          language: starlark
+          resolver: |
+            def resolve(gpu):
+              if gpu.count != 1 or gpu.min_memory_gib < 11.5:
+                return reject("需要 1 张 12 GiB 显存（>=12282 MiB）的 NVIDIA GPU (compute capability >= 8.0)")
+              return accept(gpu_memory_mib_per_device=11000)
+        api:
+          health_endpoint: /health
+          operations:
+            - request_encoding: json
+              type: openai.chat
+              endpoint: /v1/chat/completions
+              mode: stream
+        env:
+          API_PORT: "${GPUWORKS_API_PORT}"
+          LOOP_PASSES: "2"
+          LOOP_QG_PERM: "1"
+          BONSAI_CTX: "131072"
+          BONSAI_KV_TYPE: q4_0
+          BONSAI_SPECULATIVE: "1"
+        manual_command: |
+          set -eu
+          exec /usr/local/bin/start-looped.sh
+
+      # Fits inside the platform reservation without overrunning it, so it is the
+      # only long-lived tier that survives a co-tenant on the same card.
       - name: bonsai-loop3-27b-cuda-12g-32k
-        display_name_zh_cn: NVIDIA 12GB · 循环 T=3 · 32K
-        display_name_en: NVIDIA 12GB · looped T=3 · 32K
+        display_name_zh_cn: NVIDIA 12GB · 循环 T=3 · 32K（可混部）
+        display_name_en: NVIDIA 12GB · looped T=3 · 32K (co-tenant safe)
         scenario: throughput
         engine: callable
         image: ghcr.io/vicnoah/gpuworks-looped-bonsai-nvidia:looped-t3-cuda12.8
