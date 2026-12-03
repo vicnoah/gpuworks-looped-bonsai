@@ -1,53 +1,54 @@
 #!/bin/bash
-# Teacher-forced A/B on the q/gate ordering: score a fixed text with
-#   perm=1  (delta permuted [q;gate] -> head-interleaved)
-#   perm=0  (delta added as stored)
-# The variant with the lower NLL is the one whose layout matches the checkpoint.
+# Teacher-forced A/B of the q/gate ordering: score the same text with
+#   LOOP_QG_PERM=1  (delta wrapped from [q;gate] into head-interleaved order)
+#   LOOP_QG_PERM=0  (delta added exactly as stored in the checkpoint)
+# The variant with the lower NLL is the one whose row order matches the weights.
 #
-#   ./ab_qg.sh [port]
+#   ./ab_qg.sh <image> [port] [ngl] [passes] [cache_dir]
 set -u
-PORT="${1:-18090}"
-GPU="${GPU:-1}"
+IMG="${1:?image}"
+PORT="${2:-18090}"
+NGL="${3:-99}"
+PASSES="${4:-3}"
+CACHE_DIR="${5:-/home/vector/loopcache3}"
 TEXT_FILE="${TEXT_FILE:-/home/vector/loopbuild2/ab_text.txt}"
-GGUF="${GGUF:-/cache/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp-loop3-ws.gguf}"
+GPU="${GPU:-1}"
+GGUF_NAME="Ternary-Bonsai-2.5-27B-PTQ1_0-mtp-loop${PASSES}-ws.gguf"
 
-score() {  # $1 = LOOP_QG_PERM
-  local perm="$1" name="ab-$1-$PORT"
+score() {
+  local perm="$1" name="ab$perm-$PORT"
   docker rm -f "$name" >/dev/null 2>&1
-  docker run -d --name "$name" \
-    -e LOOP_PASSES=3 -e LOOP_QG_PERM="$perm" \
-    -v /home/vector/loopbuild2/cpu:/b:ro \
-    -v /home/vector/loopcache3:/cache:ro \
-    -v /home/vector/loopbuild2:/work:ro \
-    -p "$PORT":8080 ubuntu:24.04 \
-    bash -lc "LD_LIBRARY_PATH=/b exec /b/llama-server -m $GGUF -c 2048 -t 48 -ngl 0 \
-      --host 0.0.0.0 --port 8080 --alias m --no-warmup" >/dev/null
+  docker run -d --name "$name" --gpus all \
+    -e CUDA_VISIBLE_DEVICES="$GPU" \
+    -e LOOP_PASSES="$PASSES" -e LOOP_QG_PERM="$perm" \
+    -e GPUWORKS_API_PORT=8080 -e BONSAI_CTX=2048 -e BONSAI_SPECULATIVE=0 \
+    -v "$CACHE_DIR":/cache -v /home/vector/base:/model:ro \
+    -p "$PORT":8080 "$IMG" >/dev/null || { echo "docker run failed"; return 1; }
 
-  for _ in $(seq 1 150); do
+  for _ in $(seq 1 200); do
     [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$PORT/health)" = 200 ] && break
-    docker ps --format '{{.Names}}' | grep -q "^$name$" || { echo "perm=$perm: died"; docker logs "$name" 2>&1 | tail -15; return 1; }
+    docker ps --format '{{.Names}}' | grep -q "^$name$" || { echo "perm=$perm died"; docker logs "$name" 2>&1 | tail -12; return 1; }
     sleep 2
   done
 
   python3 - "$PORT" "$TEXT_FILE" "$perm" <<'PY'
 import json, sys, urllib.request
 port, path, perm = sys.argv[1], sys.argv[2], sys.argv[3]
-text = open(path).read()
-req = {"prompt": text, "echo": True, "logprobs": 1, "n_predict": 0, "temperature": 0.0, "cache_prompt": False}
+text = open(path).read().strip()
+req = {"prompt": text, "echo": True, "logprobs": 1, "max_tokens": 1, "temperature": 0.0}
 r = urllib.request.urlopen(urllib.request.Request(
-    "http://127.0.0.1:%s/completion" % port,
-    data=json.dumps(req).encode(), headers={"Content-Type": "application/json"}), timeout=900)
+    "http://127.0.0.1:%s/v1/completions" % port,
+    data=json.dumps(req).encode(), headers={"Content-Type": "application/json"}), timeout=1800)
 d = json.load(r)
-probs = d.get("completion_probabilities") or []
-vals = []
-for i, t in enumerate(probs):
-    lp = t.get("logprob")
-    if i == 0 or lp is None:
-        continue
-    vals.append(lp)
-n = len(vals)
-print("perm=%s tokens=%d  mean_logprob=%.5f  nll=%.5f  ppl=%.3f" %
-      (perm, n, sum(vals)/max(n,1), -sum(vals)/max(n,1), pow(2.718281828, -sum(vals)/max(n,1))))
+lp = (d["choices"][0].get("logprobs") or {}).get("token_logprobs") or []
+lp = [x for x in lp if x is not None][1:]   # first token has no context
+n = len(lp)
+if n == 0:
+    print("perm=%s: no logprobs (echo unsupported?)" % perm)
+else:
+    s = sum(lp)
+    print("perm=%s  scored_tokens=%d  mean_logprob=%.5f  nll=%.5f  ppl=%.4f"
+          % (perm, n, s/n, -s/n, pow(2.718281828, -s/n)))
 PY
   docker rm -f "$name" >/dev/null 2>&1
 }
