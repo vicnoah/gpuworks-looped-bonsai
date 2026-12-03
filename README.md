@@ -16,8 +16,48 @@
 2. 适配器的 slot 表（`pass_delta`/`rem_delta`/`gamma_pass`/`dkappa_pass`…）只有 7 行，索引是
    `(p-1, T-1-p)` 经 `_clamp_slot` 夹取 —— 所以烘焙时就能按目标 T **预折叠**进 `b_eff` / `g`，
    运行时零动态索引、零额外显存。
-3. 单卡 12 GB 上，T=3（core 24–39 跑三遍）是唯一能同时保住 32K 上下文的档位；T=4 适配器更"原味"，
-   但 9.79 GiB 权重只剩 ~8K 上下文。实测数据见第 4 节。
+3. 单卡 12 GB 上，T=3（core 24–39 跑三遍）是唯一能同时保住 **64K** 上下文的档位；T=4 适配器更"原味"，
+   但 9.79 GiB 权重只剩 ~16K 上下文。实测数据见第 4 节。
+
+---
+
+## 0. 为什么不直接用官方后端
+
+官方（`jasontitus/loopedqwen`）有两条后端，都不覆盖「12 GB NVIDIA 单卡 + Bonsai」：
+
+| 后端 | 形态 | 门槛 | 本场景可用 |
+|---|---|---|---|
+| `mlx-serve` 插件 v0.3.5（`liblooped_qwen38.dylib`） | Apple Silicon / Metal | 16–24 GB Mac，16k–32k 峰值 12.1–12.6 GB 统一内存 | ✗ 非 macOS |
+| `vllm_looped_qwen38` v0.3.1（`install_cuda.sh`） | NVIDIA / CUDA | BF16 需 ≥75 GB，FP8 需 ≥48 GB；vLLM 不支持 1.76-bit ternary GGUF | ✗ 显存差 4–6 倍 |
+| **本仓库**（llama.cpp + 补丁） | NVIDIA / CUDA | **1×12 GB，64K** | ✓ |
+
+那条「Bonsai 1.76-bit MTP」的更新（`0% → 71.8%–79.3%` 接受率、`+41%` `<think>` 解码、
+`~1.3 GB` 省内存）落在 **MLX 插件**上，README 原文是
+`plugs zero-shot into … Prism's 1.76-bit Ternary Bonsai 2.5 27B … via native mlx-serve plugin v0.3.5`，
+配套产物是 macOS 的 `liblooped_qwen38.dylib` 与 `mlx-serve-plugin/`；仓库 map 里没有任何
+llama.cpp / GGUF 后端。所以这里不是重复造轮子，是补官方缺的那一格 —— 而且只补这一格。
+
+反过来，官方文档也支持这里的做法：
+
+- **适配器本来就能 zero-shot 插到 Bonsai 上**（官方实测 KL 相对 8-bit 从 `0.217` 降到 `0.160`），
+  这正是本仓库做的折叠。
+- 官方 `To Explore Next` 第 2 条把 vLLM 侧的 MTP 投机列为**尚未接线**；本仓库的 llama.cpp 版
+  已经跑通 —— 同一个 looped 模型，关掉 MTP 是 36.5 tok/s，打开是 61.4 tok/s。
+
+### Hadamard 基底：折叠适配器时最容易踩的坑
+
+Bonsai 的 GGUF 带 `prism.hadamard.version=1`、`block_size=1024`、`axis=input-last-dimension`，
+一批权重（`output.weight`、`blk.*.attn_qkv`、`blk.*.attn_gate`、`blk.*.ssm_out`、`blk.*.ffn_down` …）
+在量化时被同时旋转过。所以 LoRA delta **不能**加进权重（那是另一个基底），必须加在 matmul 的
+**输出**上、用**未旋转**的输入去算。fork 自己的注释就是契约：
+
+```cpp
+// a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
+ggml_tensor * cur_mm = build_hadamard_input(w, cur);
+```
+
+本仓库的钩子正是「读 `cur` → `[norm(x)@A]@B` → 加到 matmul 结果」，与契约一致；若把 delta 直接
+写进量化权重，适配器会退化成噪声。
 
 ---
 
