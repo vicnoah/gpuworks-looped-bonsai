@@ -167,8 +167,19 @@ static inline ggml_tensor * q35_loop_lora(
     return d ? ggml_add(ctx, out, d) : out;
 }
 
-// qwen35 fuses q with its gate *per head* (q0 g0 q1 g1 ...), so the q delta has to be
-// interleaved with zeros to land on the q half of the fused projection
+// The reference's fused q+gate projection and the GGUF may order the two halves
+// differently: [all q ; all gate] vs head-interleaved (q0 g0 q1 g1 ...). which one
+// it is depends on how the checkpoint was converted, so it is a runtime switch
+// (LOOP_QG_PERM, default 1 = permute [q;gate] -> interleaved) that can be A/B'd by
+// teacher-forced loss.
+static inline bool q35_loop_qg_perm() {
+    static const bool v = [] {
+        const char * s = getenv("LOOP_QG_PERM");
+        return !(s && (s[0] == '0' || s[0] == 'n' || s[0] == 'N'));
+    }();
+    return v;
+}
+
 static inline ggml_tensor * q35_loop_lora_qg(
         ggml_context * ctx, const llama_model & model, ggml_tensor * qg, ggml_tensor * x,
         int mode, int p, int i, int j, int64_t hd, int64_t nh) {
@@ -177,9 +188,10 @@ static inline ggml_tensor * q35_loop_lora_qg(
         return qg;
     }
     const int64_t n = d->ne[1];
-    ggml_tensor * z   = ggml_scale(ctx, d, 0.0f);
-    ggml_tensor * cat = ggml_concat(ctx,
-            ggml_reshape_3d(ctx, d, hd, nh, n),
-            ggml_reshape_3d(ctx, z, hd, nh, n), 0);
-    return ggml_add(ctx, qg, ggml_reshape_2d(ctx, cat, 2 * hd * nh, n));
+    if (!q35_loop_qg_perm() || d->ne[0] != 2 * hd * nh) {
+        return ggml_add(ctx, qg, d);
+    }
+    ggml_tensor * d3  = ggml_reshape_3d(ctx, d, hd, nh, 2);                // [hd, head, q|gate]
+    ggml_tensor * d3p = ggml_cont(ctx, ggml_permute(ctx, d3, 0, 2, 1, 3)); // -> [hd, q|gate, head]
+    return ggml_add(ctx, qg, ggml_reshape_2d(ctx, d3p, 2 * hd * nh, n));
 }
