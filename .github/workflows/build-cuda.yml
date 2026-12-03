@@ -1,0 +1,92 @@
+name: build-cuda
+
+# Builds the looped-workspace (loopedqwen adapter) fork of the PrismML llama.cpp
+# CUDA binaries and publishes them as a GPUWorks image.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "patch/**"
+      - "docker/**"
+      - ".github/workflows/build-cuda.yml"
+  workflow_dispatch:
+    inputs:
+      passes:
+        description: "loop passes baked into the image tag"
+        default: "3"
+
+env:
+  LLAMA_TAG: prism-b12232-f702476
+  IMAGE: ghcr.io/vicnoah/gpuworks-bonsai-nvidia
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: fetch the PrismML fork
+        run: |
+          set -eux
+          curl -sSL -o llama.tgz "https://codeload.github.com/PrismML-Eng/llama.cpp/tar.gz/refs/tags/${LLAMA_TAG}"
+          tar xzf llama.tgz
+          mv "llama.cpp-${LLAMA_TAG}" llama
+          du -sh llama
+
+      - name: apply the looped adapter patch
+        run: python3 patch/patch_llama.py llama
+
+      - uses: Jimver/cuda-toolkit@v0.2.20
+        with:
+          cuda: "12.8.0"
+          method: network
+          linux-local-args: '["--toolkit"]'
+
+      - name: build (CUDA, sm_89)
+        run: |
+          set -eux
+          cmake -S llama -B llama/build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_CUDA=ON \
+            -DCMAKE_CUDA_ARCHITECTURES=89 \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_CURL=OFF \
+            -DLLAMA_BUILD_SERVER=ON \
+            -DLLAMA_BUILD_UI=OFF \
+            -DLLAMA_USE_PREBUILT_UI=OFF
+          cmake --build llama/build -j"$(nproc)" --target llama-server llama-cli
+
+      - name: package
+        run: |
+          set -eux
+          mkdir -p out/bin
+          cp -a llama/build/bin/llama-server llama/build/bin/llama-cli out/bin/
+          cp -a llama/build/bin/*.so* out/bin/ || true
+          strip --strip-unneeded out/bin/*.so* out/bin/llama-server || true
+          du -sh out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: llama-looped-cuda12.8
+          path: out
+
+      - name: image context (binaries + adapter)
+        run: |
+          set -eux
+          mkdir -p docker/bin
+          cp -a out/bin/. docker/bin/
+          cp tools/loopify_gguf.py docker/loopify_gguf.py
+          curl -sSL -o docker/ckpt_200.safetensors \
+            https://hf-mirror.com/sliderforthewin/Looped-Qwen3.8-27B/resolve/main/v3.1/ckpt_200.safetensors
+          ls -la docker docker/bin | head -20
+
+      - name: image
+        run: |
+          set -eux
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker build -f docker/Dockerfile.looped -t "${IMAGE}:looped-t${{ github.event.inputs.passes || '3' }}-cuda12.8" docker
+          docker push "${IMAGE}:looped-t${{ github.event.inputs.passes || '3' }}-cuda12.8"

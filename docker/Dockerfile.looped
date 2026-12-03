@@ -1,0 +1,27 @@
+# GPUWorks runner for looped Bonsai: the PrismML llama.cpp fork patched with the
+# loopedqwen `gated_workspace` adapter (see patch/qwen35_loop.h).
+#
+# The loop itself is baked into a derived GGUF at container start: the core
+# blocks are physically repeated (one KV/GDN state slot per pass, like vLLM),
+# and the 62.8M-parameter adapter is pre-folded for the configured T.
+FROM nvidia/cuda:12.8.1-runtime-ubuntu22.04
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates python3-minimal libgomp1 \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY bin/ /opt/llama/bin/
+ENV PATH="/opt/llama/bin:${PATH}" \
+    LD_LIBRARY_PATH="/opt/llama/bin:${LD_LIBRARY_PATH}"
+
+COPY loopify_gguf.py /opt/loop/tools/loopify_gguf.py
+COPY ckpt_200.safetensors /opt/loop/ckpt.safetensors
+COPY start-looped.sh /usr/local/bin/start-looped.sh
+RUN chmod +x /usr/local/bin/start-looped.sh
+
+ENV LOOP_PASSES=3 LOOP_CORE_START=24 LOOP_CORE_END=40 LOOP_CODA_LAYERS=12 LOOP_CD_OMEGA=0.15 \
+    LOOP_CACHE=/tmp/looped \
+    BONSAI_CTX=32768 BONSAI_KV_TYPE=q4_0 BONSAI_SPECULATIVE=1
+
+WORKDIR /model
+ENTRYPOINT ["/usr/local/bin/start-looped.sh"]

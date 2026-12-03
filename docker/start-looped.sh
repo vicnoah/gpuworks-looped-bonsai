@@ -1,11 +1,12 @@
 #!/bin/sh
-# llama-server launcher for a *looped* (recurrent-depth) Bonsai GGUF.
+# llama-server launcher for a *looped* Bonsai with the loopedqwen gated-workspace adapter.
 #
-# The core block range of the ternary Bonsai 2.5 27B GGUF is baked `LOOP_PASSES`
-# times into a derived GGUF at container start (llama.cpp's qwen35 arch has no
-# num_loops support, so the repetition must live in the file, not in a flag).
-# The result is a drop-in model: stock llama-server then executes the core
-# blocks T times per token, which is exactly what the looped transformer does.
+# At start the base GGUF is rewritten into a looped GGUF:
+#   * the core blocks [LOOP_CORE_START, LOOP_CORE_END) are physically repeated
+#     T-1 times, so every pass owns its own KV cache and GDN recurrent state;
+#   * the 62.8M-parameter adapter (WorkspaceEntry + CrossPassMixer + rank-16
+#     LoRA) is pre-folded for this T and appended to the same file.
+# The patched llama-server then applies the adapter inside the repeated passes.
 set -eu
 
 MODEL_ROOT="${GPUWORKS_MODEL_PATH:-/model}"
@@ -15,12 +16,19 @@ SERVED_NAME="${GPUWORKS_SERVED_MODEL_NAME:-looped-bonsai}"
 
 CTX="${BONSAI_CTX:-32768}"
 NGL="${BONSAI_NGL:-99}"
-PASSES="${LOOP_PASSES:-2}"
-LOOP_START="${LOOP_START:-24}"
-LOOP_END="${LOOP_END:-40}"
+PASSES="${LOOP_PASSES:-3}"
+LOOP_START="${LOOP_CORE_START:-24}"
+LOOP_END="${LOOP_CORE_END:-40}"
 CACHE="${LOOP_CACHE:-/tmp/looped}"
+CKPT="${LOOP_ADAPTER:-/opt/loop/ckpt.safetensors}"
 SPECULATIVE="${BONSAI_SPECULATIVE:-1}"
 KV_TYPE="${BONSAI_KV_TYPE:-q4_0}"
+
+export LOOP_PASSES="$PASSES"
+export LOOP_CORE_START="$LOOP_START"
+export LOOP_CORE_END="$LOOP_END"
+export LOOP_CODA_LAYERS="${LOOP_CODA_LAYERS:-12}"
+export LOOP_CD_OMEGA="${LOOP_CD_OMEGA:-0.15}"
 
 SRC="$(find "$MODEL_ROOT" -maxdepth 2 -type f -name '*PTQ1_0-mtp.gguf' -print -quit 2>/dev/null || true)"
 if [ -z "$SRC" ]; then
@@ -30,10 +38,13 @@ fi
 
 OUT="$CACHE/$(basename "$SRC" .gguf)-loop${PASSES}.gguf"
 if [ ! -s "$OUT" ]; then
-  echo "loopify: baking T=$PASSES (core ${LOOP_START}..$((LOOP_END - 1))) from $SRC" >&2
+  echo "baking: T=$PASSES, core ${LOOP_START}..$((LOOP_END - 1)), adapter=$CKPT" >&2
   mkdir -p "$CACHE"
-  python3 /opt/loop/tools/loopify_gguf.py "$SRC" "$OUT" \
-    --start "$LOOP_START" --end "$LOOP_END" --passes "$PASSES" >&2
+  set -- --start "$LOOP_START" --end "$LOOP_END" --passes "$PASSES"
+  if [ -f "$CKPT" ]; then
+    set -- "$@" --adapter "$CKPT" --coda-layers "${LOOP_CODA_LAYERS:-12}"
+  fi
+  python3 /opt/loop/tools/loopify_gguf.py "$SRC" "$OUT" "$@" >&2
 fi
 
 set -- \
