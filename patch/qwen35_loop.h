@@ -91,8 +91,9 @@ static inline ggml_tensor * q35_loop_entry(
     snprintf(key, sizeof(key), "we.gm.p%d", p);
     ggml_tensor * gm = q35_loop_get(model, key);
 
-    ggml_tensor * out = ggml_add(ctx, anchor, ggml_mul(ctx, gs, ggml_sub(ctx, s_hat, anchor)));
-    out = ggml_add(ctx, out, ggml_mul(ctx, gm, delta));
+    // ggml_mul(a, b) keeps a's shape and broadcasts b, so the [n_embd] gate is b
+    ggml_tensor * out = ggml_add(ctx, anchor, ggml_mul(ctx, ggml_sub(ctx, s_hat, anchor), gs));
+    out = ggml_add(ctx, out, ggml_mul(ctx, delta, gm));
     return out;
 }
 
@@ -121,7 +122,7 @@ static inline ggml_tensor * q35_loop_mixer(
     if (dk) {
         xf = ggml_add(ctx, x, ggml_mul(ctx, x, dk));   // x * (1 + dk)
     }
-    return g ? ggml_add(ctx, xf, ggml_mul(ctx, g, delta)) : xf;
+    return g ? ggml_add(ctx, xf, ggml_mul(ctx, delta, g)) : xf;
 }
 
 // LoopCD-Hidden: m + omega*(m - m_ref), then RMS-matched back onto m
@@ -191,7 +192,7 @@ static inline ggml_tensor * q35_loop_lora_qg(
     if (!q35_loop_qg_perm() || d->ne[0] != 2 * hd * nh) {
         return ggml_add(ctx, qg, d);
     }
-    ggml_tensor * d3  = ggml_reshape_3d(ctx, d, hd, nh, 2);                // [hd, head, q|gate]
-    ggml_tensor * d3p = ggml_cont(ctx, ggml_permute(ctx, d3, 0, 2, 1, 3)); // -> [hd, q|gate, head]
-    return ggml_add(ctx, qg, ggml_reshape_2d(ctx, d3p, 2 * hd * nh, n));
+    ggml_tensor * d4  = ggml_reshape_4d(ctx, d, hd, nh, 2, n);              // [hd, head, q|gate, token]
+    ggml_tensor * d4p = ggml_cont(ctx, ggml_permute(ctx, d4, 0, 2, 1, 3));  // -> [hd, q|gate, head, token]
+    return ggml_add(ctx, qg, ggml_reshape_2d(ctx, d4p, 2 * hd * nh, n));
 }
