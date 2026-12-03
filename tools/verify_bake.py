@@ -126,14 +126,15 @@ def main():
 
     base_gs = st.get("workspace_entry.g_state_base")
     base_gm = st.get("workspace_entry.g_mix_base")
+    full = n_slots * 5120
     for p in range(1, T):
         pi, ri = slot(p - 1, n_slots, a.tmax), slot(T - 1 - p, n_slots, a.tmax)
         gs = [b + s + r for b, s, r in zip(base_gs,
-                                          row(st.get("workspace_entry.g_state_pass"), pi),
-                                          row(st.get("workspace_entry.g_state_rem"), ri))]
+                                          row(st.get("workspace_entry.g_state_pass", limit=full), pi),
+                                          row(st.get("workspace_entry.g_state_rem", limit=full), ri))]
         gm = [b + s + r for b, s, r in zip(base_gm,
-                                           row(st.get("workspace_entry.g_mix_pass"), pi),
-                                           row(st.get("workspace_entry.g_mix_rem"), ri))]
+                                           row(st.get("workspace_entry.g_mix_pass", limit=full), pi),
+                                           row(st.get("workspace_entry.g_mix_rem", limit=full), ri))]
         cmp("we.gs.p%d" % p, tensor(f, data_start, infos["blk.0.attn_norm.we.gs.p%d" % p]),
             [math.tanh(x) for x in gs])
         cmp("we.gm.p%d" % p, tensor(f, data_start, infos["blk.0.attn_norm.we.gm.p%d" % p]), gm)
@@ -143,9 +144,9 @@ def main():
         pfx = "core_steps.%d.layer." % i
         sub = "linear_attn.in_proj_qkv" if i != 3 else "self_attn.q_proj"
         key = pfx + sub + ".lora_b"
-        want_b = st.get(key)
-        pd = st.get(pfx + sub + ".pass_delta")
-        rd = st.get(pfx + sub + ".rem_delta")
+        want_b = st.get(key, limit=64)
+        pd = st.get(pfx + sub + ".pass_delta", limit=n_slots * 16)
+        rd = st.get(pfx + sub + ".rem_delta", limit=n_slots * 16)
         p = 1
         pi, ri = slot(p - 1, n_slots, a.tmax), slot(T - 1 - p, n_slots, a.tmax)
         rank = 16
