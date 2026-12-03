@@ -265,9 +265,9 @@ def main():
                     // LoopCD ref is "prev" -> m_{T-2}: at the final pass m_{p-1} *is* m_{T-2}
                     loop_penult = loop_prev;
                     inpL        = q35_loop_entry(ctx0, model, p, loop_anchor, loop_prev);
-                } else {
-                    inpL = q35_loop_mixer(ctx0, model, p, i, inpL, loop_prev);
                 }
+                // the reference mixes every core step, i == 0 included (after the entry gate)
+                inpL = q35_loop_mixer(ctx0, model, p, i, inpL, loop_prev);
                 loop_mode = 1;
                 loop_p    = p;
                 loop_i    = i;
