@@ -25,6 +25,7 @@ Two things happen here:
 
 import argparse
 import json
+import math
 import os
 import struct
 import sys
@@ -202,7 +203,8 @@ def build_adapter(path, passes, core_start, core_end, coda_layers, ref_layers):
         row = lambda t, k: t[k * 5120:(k + 1) * 5120]
         gs = vec_add(gs_base, row(gs_p, pi), row(gs_r, ri))
         gm = vec_add(gm_base, row(gm_p, pi), row(gm_r, ri))
-        add("we.gs.p%d" % p, [5120], GGML_TYPE_F32, f32_bytes([0.7615941559557649 * x for x in gs]))  # tanh
+        # gs_eff is pre-tanh'd in stage_from_ckpt (torch.tanh(gs)), gm_eff is not
+        add("we.gs.p%d" % p, [5120], GGML_TYPE_F32, f32_bytes([math.tanh(x) for x in gs]))
         add("we.gm.p%d" % p, [5120], GGML_TYPE_F32, f32_bytes(gm))
 
     # ---- per core step
